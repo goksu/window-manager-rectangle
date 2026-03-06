@@ -123,6 +123,14 @@ class AccessibilityElement {
         guard let position = position, let size = size else { return .null }
         return .init(origin: position, size: size)
     }
+
+    var title: String? {
+        guard let title = windowElement?.wrappedElement.getValue(.title) as? String else {
+            return nil
+        }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
     
     /// The Accessebility API only allows size & position adjustments individually.
     /// To handle moving to different displays, we have to adjust the size then the position, then the size again since macOS will enforce sizes that fit on the current display.
@@ -212,6 +220,11 @@ class AccessibilityElement {
     
     var pid: pid_t? {
         wrappedElement.getPid()
+    }
+
+    var bundleIdentifier: String? {
+        guard let pid else { return nil }
+        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
     }
     
     var windowElement: AccessibilityElement? {

@@ -222,6 +222,11 @@ class SnappingManager {
                     }
                 }
             }
+
+            if windowMoving {
+                AppDelegate.windowHistory.scheduleLayoutSnapshot()
+            }
+
             windowElement = nil
             windowId = nil
             windowMoving = false

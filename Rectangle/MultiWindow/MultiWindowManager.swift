@@ -15,18 +15,23 @@ class MultiWindowManager {
         switch parameters.action {
         case .reverseAll:
             ReverseAllManager.reverseAll(windowElement: parameters.windowElement)
+            AppDelegate.windowHistory.scheduleLayoutSnapshot()
             return true
         case .tileAll:
             tileAllWindowsOnScreen(windowElement: parameters.windowElement)
+            AppDelegate.windowHistory.scheduleLayoutSnapshot()
             return true
         case .cascadeAll:
             cascadeAllWindowsOnScreen(windowElement: parameters.windowElement)
+            AppDelegate.windowHistory.scheduleLayoutSnapshot()
             return true
         case .cascadeActiveApp:
             cascadeActiveAppWindowsOnScreen(windowElement: parameters.windowElement)
+            AppDelegate.windowHistory.scheduleLayoutSnapshot()
             return true
         case .tileActiveApp:
             tileActiveAppWindowsOnScreen(windowElement: parameters.windowElement)
+            AppDelegate.windowHistory.scheduleLayoutSnapshot()
             return true
         default:
             return false

@@ -57,6 +57,7 @@ class WindowManager {
                 frontmostWindowElement.setFrame(restoreRect)
             }
             AppDelegate.windowHistory.lastRectangleActions.removeValue(forKey: windowId)
+            AppDelegate.windowHistory.scheduleLayoutSnapshot()
             return
         }
         
@@ -204,6 +205,7 @@ class WindowManager {
         }
         
         recordAction(windowId: result.windowId, resultingRect: resultingRect, action: calcResult.resultingAction, subAction: calcResult.resultingSubAction)
+        AppDelegate.windowHistory.scheduleLayoutSnapshot()
         
         if Logger.logging {
             var logItems = ["\(result.action.name)",

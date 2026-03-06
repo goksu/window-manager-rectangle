@@ -26,6 +26,7 @@ The preferences window is purposefully slim, but there's a lot that can be modif
 - [Make Smaller/Make Larger width only](#make-smallermake-larger-width-only)
 - [Make Smaller/Make Larger height only](#make-smallermake-larger-height-only)
 - [Disabling window restore when moving windows](#disabling-window-restore-when-moving-windows)
+- [Remember window layouts per display setup](#remember-window-layouts-per-display-setup)
 - [Changing the margin for the snap areas](#changing-the-margin-for-the-snap-areas)
 - [Setting gaps at the screen edges](#setting-gaps-at-the-screen-edges)
 - [Ignore specific drag to snap areas](#ignore-specific-drag-to-snap-areas)
@@ -366,6 +367,28 @@ defaults write com.knollsoft.Rectangle smallerHeight -dict-add keyCode -float 33
 ```bash
 defaults write com.knollsoft.Rectangle unsnapRestore -int 2
 ```
+
+## Remember window layouts per display setup
+
+Enable automatic window layout memory for each monitor configuration (default behavior):
+
+```bash
+defaults write com.knollsoft.WMR windowLayoutMemory -int 1
+```
+
+Disable automatic window layout memory:
+
+```bash
+defaults write com.knollsoft.WMR windowLayoutMemory -int 2
+```
+
+Clear all saved window layouts:
+
+```bash
+defaults delete com.knollsoft.WMR windowLayoutMemoryData
+```
+
+If you're running the stock Rectangle app instead of this fork, replace `com.knollsoft.WMR` with `com.knollsoft.Rectangle`.
 
 ## Changing the margin for the snap areas
 

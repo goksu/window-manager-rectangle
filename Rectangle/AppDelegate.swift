@@ -14,7 +14,7 @@ import os.log
 @NSApplicationMain
 class AppDelegate: NSObject, NSApplicationDelegate {
 
-    static let launcherAppId = "com.knollsoft.RectangleLauncher"
+    static let launcherAppId = "com.knollsoft.WMRLauncher"
 
     private let accessibilityAuthorization = AccessibilityAuthorization()
     private let statusItem = RectangleStatusItem.instance
@@ -46,6 +46,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @IBOutlet weak var quitMenuItem: NSMenuItem!
     
     var eighthsMenuItem: NSMenuItem?
+    var windowLayoutMemoryMenuItem: NSMenuItem?
+    var resetWindowLayoutMemoryMenuItem: NSMenuItem?
     
     static var instance: AppDelegate {
         NSApp.delegate as! AppDelegate
@@ -74,7 +76,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.statusMenu = alreadyTrusted
             ? mainStatusMenu
             : unauthorizedMenu
-        
+
+        updateMenuAppNameTitles()
+
+        if mainStatusMenu.index(of: updatesMenuItem) >= 0 {
+            mainStatusMenu.removeItem(updatesMenuItem)
+        }
+
         mainStatusMenu.autoenablesItems = false
         addWindowActionMenuItems()
  
@@ -89,6 +97,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.shortcutManager.reloadFromDefaults()
             self.snappingManager.reloadFromDefaults()
             self.initializeTodo(false)
+            AppDelegate.windowHistory.restoreLayoutForCurrentProfileIfNeeded()
         })
         
         Notification.Name.todoMenuToggled.onPost(using: { _ in
@@ -138,6 +147,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         self.applicationToggle = ApplicationToggle(shortcutManager: shortcutManager)
         self.snappingManager = SnappingManager()
         self.titleBarManager = TitleBarManager()
+        AppDelegate.windowHistory.startLayoutMemoryObservation()
+        AppDelegate.windowHistory.restoreLayoutForCurrentProfileIfNeeded()
         self.initializeTodo()
         checkForProblematicApps()
         MacTilingDefaults.checkForBuiltInTiling(skipIfAlreadyNotified: true)
@@ -268,6 +279,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @IBAction func checkForUpdates(_ sender: Any) {
         updaterController.checkForUpdates(sender)
     }
+
+    @objc func toggleWindowLayoutMemory(_ sender: NSMenuItem) {
+        let enabled = sender.state == .off
+        AppDelegate.windowHistory.setLayoutMemoryEnabled(enabled)
+        updateWindowLayoutMemoryMenuItems(menu: mainStatusMenu)
+    }
+
+    @objc func resetWindowLayoutMemory(_ sender: NSMenuItem) {
+        let question = NSLocalizedString("Reset saved window layouts?", tableName: "Main", value: "Reset saved window layouts?", comment: "")
+        let text = NSLocalizedString("This clears all remembered layouts for every display setup.", tableName: "Main", value: "This clears all remembered layouts for every display setup.", comment: "")
+        let confirm = NSLocalizedString("Reset", tableName: "Main", value: "Reset", comment: "")
+        let cancel = NSLocalizedString("Cancel", tableName: "Main", value: "Cancel", comment: "")
+
+        let response = AlertUtil.twoButtonAlert(question: question, text: text, confirmText: confirm, cancelText: cancel)
+        if response == .alertFirstButtonReturn {
+            AppDelegate.windowHistory.resetSavedLayouts()
+        }
+
+        updateWindowLayoutMemoryMenuItems(menu: mainStatusMenu)
+    }
     
     @IBAction func authorizeAccessibility(_ sender: Any) {
         accessibilityAuthorization.showAuthorizationWindow()
@@ -305,7 +336,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 extension AppDelegate: NSMenuDelegate {
-    
+
+    private func currentAppName() -> String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? "Rectangle"
+    }
+
+    private func updateMenuAppNameTitles() {
+        let appName = currentAppName()
+        quitMenuItem.title = "Quit \(appName)"
+
+        if let unauthorizedQuitItem = unauthorizedMenu.items.first(where: { $0.action == #selector(NSApplication.terminate(_:)) }) {
+            unauthorizedQuitItem.title = "Quit \(appName)"
+        }
+
+        if let unauthorizedAboutItem = unauthorizedMenu.items.first(where: { $0.action == #selector(NSApplication.orderFrontStandardAboutPanel(_:)) }) {
+            unauthorizedAboutItem.title = "About \(appName)"
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         if menu != mainStatusMenu {
             updateWindowActionMenuItems(menu: menu)
@@ -324,7 +372,9 @@ extension AppDelegate: NSMenuDelegate {
         
         updateWindowActionMenuItems(menu: menu)
         updateTodoModeMenuItems(menu: menu)
+        updateWindowLayoutMemoryMenuItems(menu: menu)
 
+        updateMenuAppNameTitles()
         viewLoggingMenuItem.keyEquivalentModifierMask = .option
         quitMenuItem.keyEquivalent = "q"
         quitMenuItem.keyEquivalentModifierMask = .command
@@ -362,6 +412,17 @@ extension AppDelegate: NSMenuDelegate {
             }
         }
     }
+
+    func updateWindowLayoutMemoryMenuItems(menu: NSMenu) {
+        guard menu == mainStatusMenu,
+              let windowLayoutMemoryMenuItem,
+              let resetWindowLayoutMemoryMenuItem else {
+            return
+        }
+
+        windowLayoutMemoryMenuItem.state = AppDelegate.windowHistory.layoutMemoryEnabled ? .on : .off
+        resetWindowLayoutMemoryMenuItem.isEnabled = AppDelegate.windowHistory.hasSavedLayouts
+    }
     
     func menuDidClose(_ menu: NSMenu) {
         for menuItem in menu.items {
@@ -377,61 +438,50 @@ extension AppDelegate: NSMenuDelegate {
         guard let windowAction = sender.representedObject as? WindowAction else { return }
         windowAction.postMenu()
     }
+
+    private var quickMenuActions: [WindowAction] {
+        [.leftHalf, .rightHalf, .centerHalf, .topHalf, .bottomHalf]
+    }
     
     func addWindowActionMenuItems() {
         var menuIndex = 0
-        var categoryMenus: [CategoryMenu] = []
-        for action in WindowAction.active {
+        for action in quickMenuActions {
             guard let displayName = action.displayName else { continue }
             let newMenuItem = NSMenuItem(title: displayName, action: #selector(executeMenuWindowAction), keyEquivalent: "")
             newMenuItem.representedObject = action
-
-            if !Defaults.showAllActionsInMenu.userEnabled, let category = action.category {
-                if menuIndex != 0 && action.firstInGroup {
-                    let menu = NSMenu(title: category.displayName)
-                    menu.autoenablesItems = false
-                    categoryMenus.append(CategoryMenu(menu: menu, category: category))
-                }
-                categoryMenus.last?.menu.addItem(newMenuItem)
-                continue
-            }
-            
-            if menuIndex != 0 && action.firstInGroup {
-                mainStatusMenu.insertItem(NSMenuItem.separator(), at: menuIndex)
-                menuIndex += 1
-            }
             mainStatusMenu.insertItem(newMenuItem, at: menuIndex)
             menuIndex += 1
         }
-
-        if !categoryMenus.isEmpty {
-            mainStatusMenu.insertItem(NSMenuItem.separator(), at: menuIndex)
-            menuIndex += 1
-            
-            for categoryMenu in categoryMenus {
-                categoryMenu.menu.delegate = self
-                let menuMenuItem = NSMenuItem(title: categoryMenu.category.displayName, action: nil, keyEquivalent: "")
-                if categoryMenu.category == .eighths {
-                    eighthsMenuItem = menuMenuItem
-                    eighthsMenuItem?.isHidden = !Defaults.showEighthsInMenu.userEnabled
-                }
-                mainStatusMenu.insertItem(menuMenuItem, at: menuIndex)
-                mainStatusMenu.setSubmenu(categoryMenu.menu, for: menuMenuItem)
-                menuIndex += 1
-            }
-        }
         
         mainStatusMenu.insertItem(NSMenuItem.separator(), at: menuIndex)
+        menuIndex += 1
 
+        let rememberLayoutsItem = NSMenuItem(
+            title: NSLocalizedString("Remember Window Layouts", tableName: "Main", value: "Remember Window Layouts", comment: ""),
+            action: #selector(toggleWindowLayoutMemory),
+            keyEquivalent: ""
+        )
+        rememberLayoutsItem.target = self
+        mainStatusMenu.insertItem(rememberLayoutsItem, at: menuIndex)
+        windowLayoutMemoryMenuItem = rememberLayoutsItem
+        menuIndex += 1
+
+        let resetLayoutsItem = NSMenuItem(
+            title: NSLocalizedString("Reset Saved Window Layouts…", tableName: "Main", value: "Reset Saved Window Layouts…", comment: ""),
+            action: #selector(resetWindowLayoutMemory),
+            keyEquivalent: ""
+        )
+        resetLayoutsItem.target = self
+        mainStatusMenu.insertItem(resetLayoutsItem, at: menuIndex)
+        resetWindowLayoutMemoryMenuItem = resetLayoutsItem
+        menuIndex += 1
+
+        updateWindowLayoutMemoryMenuItems(menu: mainStatusMenu)
+
+        mainStatusMenu.insertItem(NSMenuItem.separator(), at: menuIndex)
         menuIndex += 1
         addTodoModeMenuItems(startingIndex: menuIndex)
     }
-    
-    struct CategoryMenu {
-        let menu: NSMenu
-        let category: WindowActionCategory
-    }
-    
 }
 
 // todo mode

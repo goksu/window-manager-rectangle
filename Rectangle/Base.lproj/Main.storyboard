@@ -3564,6 +3564,9 @@ DQ
                         </constraints>
                     </view>
                     <connections>
+                        <outlet property="authorizeTitleField" destination="8BY-qu-jQ8" id="W6z-g9-7av"/>
+                        <outlet property="enableAppField" destination="TlJ-Di-kby" id="dQw-bk-NnU"/>
+                        <outlet property="permissionDescriptionField" destination="AdB-Z9-aJk" id="k2A-RW-Qy6"/>
                         <outlet property="openSysPrefsButton" destination="LtJ-oN-QeI" id="8qu-hY-Yqt"/>
                         <outlet property="padlockField" destination="6GN-iB-M1L" id="sDW-zz-so8"/>
                         <outlet property="sysPrefsPathField" destination="XRC-ST-jLi" id="dsy-lz-XdE"/>

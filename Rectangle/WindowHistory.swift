@@ -18,11 +18,14 @@ class WindowHistory {
     private let screenDetection = ScreenDetection()
     private let snapshotDebounceSeconds = 0.75
     private let restoreDebounceSeconds = 1.0
+    private let secondaryRestoreDebounceSeconds = 2.25
+    private let excludedBundleIdsForLayoutMemory: Set<String> = ["com.apple.loginwindow"]
 
     private var storedLayouts = StoredLayoutMemory()
     private var screenChangeObserver: NSObjectProtocol?
     private var pendingSnapshot: DispatchWorkItem?
     private var pendingRestore: DispatchWorkItem?
+    private var pendingSecondaryRestore: DispatchWorkItem?
     private var restoringLayout = false
 
     var layoutMemoryEnabled: Bool {
@@ -30,7 +33,7 @@ class WindowHistory {
     }
 
     var hasSavedLayouts: Bool {
-        !storedLayouts.profiles.isEmpty
+        !storedLayouts.profiles.isEmpty || !storedLayouts.appFallbacks.isEmpty
     }
 
     init() {
@@ -90,22 +93,23 @@ class WindowHistory {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return }
 
-        let profileKey = screenProfileKey(for: screens)
-        guard let storedProfile = storedLayouts.profiles[profileKey], !storedProfile.windows.isEmpty else {
-            return
-        }
-
         let windowReferences = buildWindowReferences(from: AccessibilityElement.getAllWindowElements())
         guard !windowReferences.isEmpty else { return }
 
-        var titleGroups = Dictionary(grouping: windowReferences, by: { $0.titleGroupKey })
-        for (key, group) in titleGroups {
-            titleGroups[key] = group.sorted(by: { $0.windowId < $1.windowId })
-        }
+        let storedProfile = bestStoredProfile(for: screens)
 
-        var appGroups = Dictionary(grouping: windowReferences, by: { $0.bundleId })
-        for (key, group) in appGroups {
-            appGroups[key] = group.sorted(by: { $0.windowId < $1.windowId })
+        var titleGroups = [String: [WindowReference]]()
+        var appGroups = [String: [WindowReference]]()
+        if let storedProfile, !storedProfile.windows.isEmpty {
+            titleGroups = Dictionary(grouping: windowReferences, by: { $0.titleGroupKey })
+            for (key, group) in titleGroups {
+                titleGroups[key] = group.sorted(by: { $0.windowId < $1.windowId })
+            }
+
+            appGroups = Dictionary(grouping: windowReferences, by: { $0.bundleId })
+            for (key, group) in appGroups {
+                appGroups[key] = group.sorted(by: { $0.windowId < $1.windowId })
+            }
         }
 
         var screensByKey = [String: NSScreen]()
@@ -124,45 +128,49 @@ class WindowHistory {
 
         var matchedWindowIds = Set<CGWindowID>()
 
-        for storedWindow in storedProfile.windows {
-            let titleGroupKey = WindowReference.titleGroupKey(bundleId: storedWindow.bundleId, title: storedWindow.title)
+        if let storedProfile, !storedProfile.windows.isEmpty {
+            for storedWindow in storedProfile.windows {
+                let titleGroupKey = WindowReference.titleGroupKey(bundleId: storedWindow.bundleId, title: storedWindow.title)
 
-            var matchedReference = reference(
-                at: storedWindow.titleGroupIndex,
-                in: titleGroups[titleGroupKey],
-                excluding: matchedWindowIds
-            )
-
-            if matchedReference == nil {
-                matchedReference = reference(
-                    at: storedWindow.appGroupIndex,
-                    in: appGroups[storedWindow.bundleId],
+                var matchedReference = reference(
+                    at: storedWindow.titleGroupIndex,
+                    in: titleGroups[titleGroupKey],
                     excluding: matchedWindowIds
                 )
-            }
 
-            guard let matchedReference else { continue }
-            matchedWindowIds.insert(matchedReference.windowId)
+                if matchedReference == nil {
+                    matchedReference = reference(
+                        at: storedWindow.appGroupIndex,
+                        in: appGroups[storedWindow.bundleId],
+                        excluding: matchedWindowIds
+                    )
+                }
 
-            let targetScreen = screensByKey[storedWindow.screenKey] ?? NSScreen.main ?? screens.first
-            guard let targetScreen else { continue }
+                guard let matchedReference else { continue }
 
-            let visibleFrame = targetScreen.adjustedVisibleFrame()
-            guard visibleFrame.width > 0, visibleFrame.height > 0 else { continue }
+                let detectedScreen = screenDetection.detectScreens(using: matchedReference.element)?.currentScreen
+                let targetScreen = screensByKey[storedWindow.screenKey] ?? detectedScreen ?? NSScreen.main ?? screens.first
+                guard let targetScreen,
+                      let restoredRect = restoredRect(normalizedRect: storedWindow.normalizedRect, in: targetScreen) else {
+                    continue
+                }
 
-            let restoredRect = storedWindow.normalizedRect.denormalized(in: visibleFrame)
-            guard isValidFrame(restoredRect) else { continue }
-
-            if matchedReference.element.frame != restoredRect {
-                matchedReference.element.setFrame(restoredRect)
+                matchedWindowIds.insert(matchedReference.windowId)
+                if matchedReference.element.frame != restoredRect {
+                    matchedReference.element.setFrame(restoredRect)
+                }
             }
         }
+
+        restoreUnmatchedWindowsFromAppFallback(windowReferences: windowReferences, matchedWindowIds: matchedWindowIds)
     }
 
     private func handleScreenParametersDidChange() {
         guard layoutMemoryEnabled else { return }
 
+        pendingSnapshot?.cancel()
         pendingRestore?.cancel()
+        pendingSecondaryRestore?.cancel()
 
         let restoreWorkItem = DispatchWorkItem { [weak self] in
             self?.restoreLayoutForCurrentProfileIfNeeded()
@@ -170,6 +178,13 @@ class WindowHistory {
         pendingRestore = restoreWorkItem
 
         DispatchQueue.main.asyncAfter(deadline: .now() + restoreDebounceSeconds, execute: restoreWorkItem)
+
+        let secondaryRestoreWorkItem = DispatchWorkItem { [weak self] in
+            self?.restoreLayoutForCurrentProfileIfNeeded()
+        }
+        pendingSecondaryRestore = secondaryRestoreWorkItem
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + secondaryRestoreDebounceSeconds, execute: secondaryRestoreWorkItem)
     }
 
     private func captureLayoutSnapshot() {
@@ -181,21 +196,28 @@ class WindowHistory {
         let profileKey = screenProfileKey(for: screens)
         let windowReferences = buildWindowReferences(from: AccessibilityElement.getAllWindowElements())
         guard !windowReferences.isEmpty else { return }
+        let sortedWindowReferences = windowReferences.sorted(by: { $0.windowId < $1.windowId })
+
+        let now = Date()
+        let existingWindows = storedLayouts.profiles[profileKey]?.windows ?? []
+        let existingWindowsByIdentity = Dictionary(uniqueKeysWithValues: existingWindows.map { (windowIdentityKey(for: $0), $0) })
 
         let titleIndexesByWindowId = makeGroupIndexMap(
-            references: windowReferences,
+            references: sortedWindowReferences,
             groupingBy: { $0.titleGroupKey }
         )
 
         let appIndexesByWindowId = makeGroupIndexMap(
-            references: windowReferences,
+            references: sortedWindowReferences,
             groupingBy: { $0.bundleId }
         )
 
         var storedWindows = [StoredWindow]()
-        storedWindows.reserveCapacity(windowReferences.count)
+        storedWindows.reserveCapacity(sortedWindowReferences.count)
+        var changedAppFallbacks = [String: StoredAppFallback]()
+        var initialAppFallbacks = [String: StoredAppFallback]()
 
-        for reference in windowReferences {
+        for reference in sortedWindowReferences {
             guard let currentScreen = screenDetection.detectScreens(using: reference.element)?.currentScreen else {
                 continue
             }
@@ -220,6 +242,27 @@ class WindowHistory {
                     normalizedRect: normalizedRect
                 )
             )
+
+            guard let storedWindow = storedWindows.last else { continue }
+
+            let fallback = StoredAppFallback(
+                title: reference.title,
+                titleGroupIndex: titleGroupIndex,
+                appGroupIndex: appGroupIndex,
+                normalizedRect: normalizedRect,
+                updatedAt: now
+            )
+
+            if hasMeaningfulLayoutChange(
+                previous: existingWindowsByIdentity[windowIdentityKey(for: storedWindow)],
+                current: storedWindow
+            ) {
+                changedAppFallbacks[reference.bundleId] = fallback
+            }
+
+            if storedLayouts.appFallbacks[reference.bundleId] == nil {
+                initialAppFallbacks[reference.bundleId] = fallback
+            }
         }
 
         guard !storedWindows.isEmpty else { return }
@@ -234,15 +277,24 @@ class WindowHistory {
             return lhs.titleGroupIndex < rhs.titleGroupIndex
         }
 
-        storedLayouts.profiles[profileKey] = StoredProfile(windows: storedWindows, updatedAt: Date())
+        storedLayouts.profiles[profileKey] = StoredProfile(windows: storedWindows, updatedAt: now)
+
+        for (bundleId, fallback) in changedAppFallbacks {
+            storedLayouts.appFallbacks[bundleId] = fallback
+        }
+
+        for (bundleId, fallback) in initialAppFallbacks where storedLayouts.appFallbacks[bundleId] == nil {
+            storedLayouts.appFallbacks[bundleId] = fallback
+        }
+
         persistStoredLayouts()
     }
 
     private func buildWindowReferences(from windowElements: [AccessibilityElement]) -> [WindowReference] {
         windowElements.compactMap { windowElement in
-            guard shouldIncludeForLayoutMemory(windowElement),
-                  let windowId = windowElement.windowId,
-                  let bundleId = windowElement.bundleIdentifier else {
+            guard let windowId = windowElement.windowId,
+                  let bundleId = windowElement.bundleIdentifier,
+                  shouldIncludeForLayoutMemory(windowElement, windowId: windowId, bundleId: bundleId) else {
                 return nil
             }
 
@@ -255,14 +307,17 @@ class WindowHistory {
         }
     }
 
-    private func shouldIncludeForLayoutMemory(_ windowElement: AccessibilityElement) -> Bool {
-        guard let windowId = windowElement.windowId,
-              windowElement.isWindow == true,
+    private func shouldIncludeForLayoutMemory(_ windowElement: AccessibilityElement, windowId: CGWindowID, bundleId: String) -> Bool {
+        guard windowElement.isWindow == true,
               windowElement.isSheet != true,
               windowElement.isFullScreen != true,
               windowElement.isMinimized != true,
               windowElement.isHidden != true,
               windowElement.isSystemDialog != true else {
+            return false
+        }
+
+        if excludedBundleIdsForLayoutMemory.contains(bundleId) {
             return false
         }
 
@@ -272,6 +327,133 @@ class WindowHistory {
 
         let frame = windowElement.frame
         return isValidFrame(frame)
+    }
+
+    private func restoreUnmatchedWindowsFromAppFallback(windowReferences: [WindowReference], matchedWindowIds: Set<CGWindowID>) {
+        guard !storedLayouts.appFallbacks.isEmpty else { return }
+
+        for reference in windowReferences where !matchedWindowIds.contains(reference.windowId) {
+            guard let appFallback = storedLayouts.appFallbacks[reference.bundleId],
+                  let targetScreen = screenDetection.detectScreens(using: reference.element)?.currentScreen,
+                  let fallbackRect = restoredRect(normalizedRect: appFallback.normalizedRect, in: targetScreen) else {
+                continue
+            }
+
+            if reference.element.frame != fallbackRect {
+                reference.element.setFrame(fallbackRect)
+            }
+        }
+    }
+
+    private func bestStoredProfile(for screens: [NSScreen]) -> StoredProfile? {
+        let exactProfileKey = screenProfileKey(for: screens)
+        if let exactProfile = storedLayouts.profiles[exactProfileKey], !exactProfile.windows.isEmpty {
+            return exactProfile
+        }
+
+        return nearestStoredProfile(for: screens)
+    }
+
+    private func nearestStoredProfile(for screens: [NSScreen]) -> StoredProfile? {
+        let targetSizes = screens.map { CGSize(width: $0.frame.width, height: $0.frame.height) }
+        let targetScreenCount = targetSizes.count
+        let targetTotalArea = targetSizes.reduce(0.0) { total, size in
+            total + (Double(size.width) * Double(size.height))
+        }
+
+        guard targetScreenCount > 0, targetTotalArea > 0 else { return nil }
+
+        var bestMatch: (score: Double, profile: StoredProfile)?
+
+        for (profileKey, profile) in storedLayouts.profiles {
+            guard !profile.windows.isEmpty else { continue }
+
+            let storedSizes = screenSizes(fromProfileKey: profileKey)
+            guard storedSizes.count == targetScreenCount else { continue }
+
+            let storedTotalArea = storedSizes.reduce(0.0) { total, size in
+                total + (Double(size.width) * Double(size.height))
+            }
+            let score = abs(storedTotalArea - targetTotalArea) / targetTotalArea
+
+            if let bestMatch {
+                if score > bestMatch.score {
+                    continue
+                }
+
+                if score == bestMatch.score, profile.updatedAt <= bestMatch.profile.updatedAt {
+                    continue
+                }
+            }
+
+            bestMatch = (score, profile)
+        }
+
+        return bestMatch?.profile
+    }
+
+    private func screenSizes(fromProfileKey profileKey: String) -> [CGSize] {
+        profileKey
+            .split(separator: "|")
+            .compactMap { screenSize(fromScreenKey: String($0)) }
+    }
+
+    private func screenSize(fromScreenKey screenKey: String) -> CGSize? {
+        guard let dimensions = screenKey.split(separator: ":").last else {
+            return nil
+        }
+
+        let components = dimensions.split(separator: "x")
+        guard components.count == 2,
+              let width = Double(components[0]),
+              let height = Double(components[1]),
+              width > 0,
+              height > 0 else {
+            return nil
+        }
+
+        return CGSize(width: width, height: height)
+    }
+
+    private func restoredRect(normalizedRect: NormalizedRect, in targetScreen: NSScreen) -> CGRect? {
+        let visibleFrame = targetScreen.adjustedVisibleFrame()
+        guard visibleFrame.width > 0, visibleFrame.height > 0 else { return nil }
+
+        let candidateRect = normalizedRect.denormalized(in: visibleFrame)
+        return sanitizedRect(candidateRect, in: visibleFrame)
+    }
+
+    private func sanitizedRect(_ rect: CGRect, in visibleFrame: CGRect) -> CGRect? {
+        guard isValidFrame(rect), isValidFrame(visibleFrame) else { return nil }
+
+        var sanitized = rect
+        let minWidth = max(1, Defaults.minimumWindowWidth.cgFloat)
+        let minHeight = max(1, Defaults.minimumWindowHeight.cgFloat)
+
+        sanitized.size.width = min(max(sanitized.size.width, minWidth), visibleFrame.width)
+        sanitized.size.height = min(max(sanitized.size.height, minHeight), visibleFrame.height)
+
+        let maxX = visibleFrame.maxX - sanitized.size.width
+        let maxY = visibleFrame.maxY - sanitized.size.height
+
+        sanitized.origin.x = min(max(sanitized.origin.x, visibleFrame.minX), maxX)
+        sanitized.origin.y = min(max(sanitized.origin.y, visibleFrame.minY), maxY)
+
+        return sanitized
+    }
+
+    private func hasMeaningfulLayoutChange(previous: StoredWindow?, current: StoredWindow) -> Bool {
+        guard let previous else { return true }
+
+        if previous.screenKey != current.screenKey {
+            return true
+        }
+
+        return !previous.normalizedRect.approximatelyEqual(to: current.normalizedRect)
+    }
+
+    private func windowIdentityKey(for storedWindow: StoredWindow) -> String {
+        "\(storedWindow.bundleId)||\(storedWindow.title ?? "")||\(storedWindow.titleGroupIndex)||\(storedWindow.appGroupIndex)"
     }
 
     private func reference(at index: Int, in group: [WindowReference]?, excluding matchedWindowIds: Set<CGWindowID>) -> WindowReference? {
@@ -324,6 +506,7 @@ class WindowHistory {
     private func clearPendingWorkItems() {
         pendingSnapshot?.cancel()
         pendingRestore?.cancel()
+        pendingSecondaryRestore?.cancel()
     }
 
     private func loadStoredLayouts() {
@@ -343,8 +526,28 @@ class WindowHistory {
 }
 
 private struct StoredLayoutMemory: Codable {
-    var version: Int = 1
+    var version: Int = 2
     var profiles: [String: StoredProfile] = [:]
+    var appFallbacks: [String: StoredAppFallback] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case profiles
+        case appFallbacks
+    }
+
+    init(version: Int = 2, profiles: [String: StoredProfile] = [:], appFallbacks: [String: StoredAppFallback] = [:]) {
+        self.version = version
+        self.profiles = profiles
+        self.appFallbacks = appFallbacks
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        profiles = try container.decodeIfPresent([String: StoredProfile].self, forKey: .profiles) ?? [:]
+        appFallbacks = try container.decodeIfPresent([String: StoredAppFallback].self, forKey: .appFallbacks) ?? [:]
+    }
 }
 
 private struct StoredProfile: Codable {
@@ -359,6 +562,14 @@ private struct StoredWindow: Codable {
     let appGroupIndex: Int
     let screenKey: String
     let normalizedRect: NormalizedRect
+}
+
+private struct StoredAppFallback: Codable {
+    let title: String?
+    let titleGroupIndex: Int
+    let appGroupIndex: Int
+    let normalizedRect: NormalizedRect
+    let updatedAt: Date
 }
 
 private struct NormalizedRect: Codable {
@@ -385,6 +596,13 @@ private struct NormalizedRect: Codable {
             width: CGFloat(width) * visibleFrame.width,
             height: CGFloat(height) * visibleFrame.height
         )
+    }
+
+    func approximatelyEqual(to other: NormalizedRect, epsilon: Double = 0.001) -> Bool {
+        abs(x - other.x) <= epsilon
+            && abs(y - other.y) <= epsilon
+            && abs(width - other.width) <= epsilon
+            && abs(height - other.height) <= epsilon
     }
 }
 

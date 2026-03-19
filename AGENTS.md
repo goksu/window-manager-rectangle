@@ -45,6 +45,22 @@ ditto "./build/Build/Products/Debug/WMR.app" "/Applications/WMR.app"
 open "/Applications/WMR.app"
 ```
 
+## Build Transfer DMG (No Xcode on Target Mac)
+
+Build and package a DMG from this machine:
+
+```bash
+xcodebuild -project "Rectangle.xcodeproj" -scheme "Rectangle" -configuration Debug -derivedDataPath "./build" CODE_SIGN_IDENTITY="-" build
+rm -rf "./build/dmg-staging" "./build/WMR.dmg"
+mkdir -p "./build/dmg-staging"
+ditto "./build/Build/Products/Debug/WMR.app" "./build/dmg-staging/WMR.app"
+ln -s "/Applications" "./build/dmg-staging/Applications"
+hdiutil create -volname "WMR" -srcfolder "./build/dmg-staging" -ov -format UDZO "./build/WMR.dmg"
+```
+
+Then copy `./build/WMR.dmg` to the other Mac and drag `WMR.app` to
+`/Applications`.
+
 ## Accessibility / TCC Notes
 
 - WMR needs Accessibility permission to move/resize windows.
